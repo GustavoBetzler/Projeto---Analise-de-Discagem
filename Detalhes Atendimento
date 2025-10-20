@@ -1,0 +1,356 @@
+import pandas as pd
+import mysql.connector
+from datetime import date
+import matplotlib.pyplot as plt
+import os
+import sys
+
+# --- CONFIGURAÇÕES GLOBAIS ---
+GRUPOS_DTMF_ORIGEM = [1001, 1002, 1003, 1004]
+FILA_DTMF_DESTINO = [2001]
+GRUPOS_ALO_DIRETO = [3001, 3002, 3003]
+CAMINHO_ARQUIVO_VENDAS = 'vendas_exemplo.csv'
+STATUS_DE_VENDA_VALIDOS = ['APROVADO', 'PENDENTE']
+
+class Colors:
+    """Classe para cores do terminal."""
+    BLUE = '\033[94m'
+    GREEN = '\033[92m'
+    YELLOW = '\033[93m'
+    RED = '\033[91m'
+    ENDC = '\033[0m'
+
+
+# ==============================================================
+# ======================== FUNÇÕES AUXILIARES ==================
+# ==============================================================
+
+def log(msg, color=Colors.ENDC):
+    """Imprime mensagens coloridas no console."""
+    print(f"{color}{msg}{Colors.ENDC}")
+
+
+def get_db_connection():
+    """Estabelece e retorna uma conexão com o banco de dados MySQL."""
+        config = {
+        'user': 'seu_usuario',
+        'password': 'sua_senha',
+        'host': 'localhost',  
+        'database': 'nome_do_banco',
+        'connection_timeout': 10
+    }
+    try:
+        conn = mysql.connector.connect(**config)
+        log("✅ Conexão com o banco estabelecida com sucesso.", Colors.GREEN)
+        return conn
+    except mysql.connector.Error as e:
+        log(f"❌ Erro ao conectar ao banco: {e}", Colors.RED)
+        log("ℹ️ Verifique as credenciais no 'get_db_connection' ou variáveis de ambiente.", Colors.YELLOW)
+        sys.exit(1)
+
+
+def read_sales_data(file_path):
+    """Lê e padroniza os dados de vendas do arquivo CSV."""
+    if not os.path.exists(file_path):
+        log(f"Aviso: Arquivo de vendas não encontrado em '{file_path}'.", Colors.YELLOW)
+        return pd.DataFrame()
+
+    try:
+        df = pd.read_csv(file_path, sep=';', encoding='latin1', dtype=str).fillna('')
+        
+        # Filtra apenas pelos status definidos na configuração
+        df = df[df['Status'].isin(STATUS_DE_VENDA_VALIDOS)]
+
+        # Geração dos números de telefone unificados (exemplo com 2 pares de colunas)
+        telefones = pd.concat([
+            df['DDD_Cliente'].str.cat(df['Fone_Cliente'], sep=''),
+            df['DDD_Contato'].str.cat(df['Fone_Contato'], sep='')
+        ]).str.replace(r'\D', '', regex=True) # Remove não-dígitos
+
+        df_final = pd.DataFrame({
+            'TelefoneCompleto': telefones,
+            'Status': list(df['Status']) * 2 # Repete a lista de status
+        })
+        
+        # Remove entradas que ficaram sem telefone
+        df_final = df_final[df_final['TelefoneCompleto'] != '']
+
+        log(f"{len(df_final):,} registros de vendas válidos carregados.", Colors.GREEN)
+        return df_final
+
+    except KeyError as e:
+        log(f"Erro ao ler o arquivo de vendas: Coluna {e} não encontrada.", Colors.RED)
+        log(f"Verifique se '{file_path}' contém as colunas 'Status', 'DDD_Cliente', 'Fone_Cliente', 'DDD_Contato', 'Fone_Contato'.", Colors.YELLOW)
+        return pd.DataFrame()
+    except Exception as e:
+        log(f"Erro ao ler o arquivo de vendas: {e}", Colors.RED)
+        return pd.DataFrame()
+
+
+# ==============================================================
+# ======================== RELATÓRIO DTMF (URA) =================
+# ==============================================================
+
+def fetch_dtmf_data(conn, data_hoje):
+    """Busca dados de disparos e transferências para o relatório DTMF."""
+    table = f"registros_chamadas_{data_hoje.strftime('%Y_%m')}"
+    dt_ini = f"{data_hoje.strftime('%Y-%m-%d')} 00:00:00"
+    dt_fim = f"{data_hoje.strftime('%Y-%m-%d')} 23:59:59"
+    
+    grupos_origem_str = ','.join(map(str, GRUPOS_DTMF_ORIGEM))
+    grupos_destino_str = ','.join(map(str, FILA_DTMF_DESTINO))
+
+    log("🔍 Buscando dados para o Quadro de Transferência (URA)...", Colors.BLUE)
+
+    query_disparos = f"""
+        SELECT grupo_origem 
+        FROM {table}
+        WHERE data_hora BETWEEN '{dt_ini}' AND '{dt_fim}'
+          AND grupo_origem IN ({grupos_origem_str})
+    """
+
+    query_transferidas = f"""
+        SELECT 
+            a.grupo_origem, 
+            b.ddd, 
+            b.telefone, 
+            b.grupo_fila_destino, 
+            ROUND(b.duracao_conversa_ms / 1000) AS duracao_seg
+        FROM {table} a
+        JOIN {table} b ON a.ddd = b.ddd AND a.telefone = b.telefone AND a.data_hora <= b.data_hora
+        WHERE a.data_hora BETWEEN '{dt_ini}' AND '{dt_fim}'
+          AND b.data_hora BETWEEN '{dt_ini}' AND '{dt_fim}'
+          AND a.grupo_origem IN ({grupos_origem_str})
+          AND b.grupo_fila_destino IN ({grupos_destino_str})
+          AND b.agente_atendimento <> '' 
+          AND b.agente_atendimento IS NOT NULL
+    """
+
+    try:
+        df_disp = pd.read_sql(query_disparos, conn)
+        df_tran = pd.read_sql(query_transferidas, conn)
+        return df_disp, df_tran
+    except pd.io.sql.DatabaseError as e:
+        log(f"Erro ao executar query: {e}", Colors.RED)
+        log("Verifique se a tabela (ex: 'registros_chamadas_...') e as colunas (ex: 'grupo_origem') existem no banco.", Colors.YELLOW)
+        return pd.DataFrame(), pd.DataFrame()
+
+
+def generate_dtmf_report(df_disp, df_tran, df_vendas):
+    """Gera o relatório DTMF completo."""
+    if df_disp.empty:
+        log("⚠️ Nenhum disparo encontrado para o relatório DTMF.", Colors.YELLOW)
+        return pd.DataFrame()
+
+    disparos = df_disp['grupo_origem'].value_counts().reset_index()
+    disparos.columns = ['Grupo Origem', 'Disparos']
+
+    if df_tran.empty:
+        log("⚠️ Nenhuma transferência encontrada.", Colors.YELLOW)
+        df_report = disparos.copy()
+        for col in ['Transferidas', 'Atend. Efetivo', 'CPC (>90s)', 'Vendas']:
+            df_report[col] = 0
+    else:
+        df_tran['TelefoneCompleto'] = df_tran['ddd'].astype(str) + df_tran['telefone'].astype(str)
+        df_tran = df_tran.merge(df_vendas, on='TelefoneCompleto', how='left')
+
+        # Garante que FILA_DTMF_DESTINO[0] exista
+        fila_principal_destino = FILA_DTMF_DESTINO[0] if FILA_DTMF_DESTINO else 0
+
+        metrics = {
+            'Transferidas': df_tran[df_tran['grupo_fila_destino'] == fila_principal_destino].groupby('grupo_origem')['TelefoneCompleto'].nunique(),
+            'Atend. Efetivo': df_tran[df_tran['duracao_seg'] > 7].groupby('grupo_origem')['TelefoneCompleto'].nunique(),
+            'CPC (>90s)': df_tran[df_tran['duracao_seg'] > 90].groupby('grupo_origem')['TelefoneCompleto'].nunique(),
+            'Vendas': df_tran.groupby('grupo_origem')['Status'].apply(lambda s: s.notna().sum())
+        }
+
+        df_grouped = pd.concat(metrics, axis=1).reset_index()
+        df_grouped.rename(columns={'grupo_origem': 'Grupo Origem'}, inplace=True)
+
+        df_report = disparos.merge(df_grouped, on='Grupo Origem', how='left').fillna(0)
+
+    # Cálculos de taxa e totais
+    df_report['% Transferência'] = (df_report['Transferidas'] / df_report['Disparos']) * 100
+    df_report['% CPC'] = (df_report['CPC (>90s)'] / df_report['Atend. Efetivo']) * 100
+    df_report['Conversão (%)'] = (df_report['Vendas'] / df_report['Transferidas']) * 100
+    df_report.fillna(0, inplace=True)
+    df_report.sort_values(by='Grupo Origem', inplace=True)
+
+    total = df_report.sum(numeric_only=True)
+    total['Grupo Origem'] = 'TOTAL'
+    for col, num, den in [
+        ('% Transferência', 'Transferidas', 'Disparos'),
+        ('% CPC', 'CPC (>90s)', 'Atend. Efetivo'),
+        ('Conversão (%)', 'Vendas', 'Transferidas')
+    ]:
+        total[col] = (total[num] / total[den]) * 100 if total[den] > 0 else 0
+
+    df_final = pd.concat([df_report, pd.DataFrame([total])], ignore_index=True)
+
+    int_cols = ['Disparos', 'Transferidas', 'Atend. Efetivo', 'CPC (>90s)', 'Vendas']
+    df_final[int_cols] = df_final[int_cols].astype(int)
+    for col in ['% Transferência', '% CPC', 'Conversão (%)']:
+        df_final[col] = df_final[col].map('{:.2f}%'.format)
+
+    return df_final[['Grupo Origem', 'Disparos', 'Transferidas', '% Transferência',
+                     'Atend. Efetivo', 'CPC (>90s)', '% CPC', 'Vendas', 'Conversão (%)']]
+
+
+# ==============================================================
+# =================== RELATÓRIO ATENDIMENTO DIRETO ===============
+# ==============================================================
+
+def fetch_direct_call_data(conn, data_hoje):
+    """Busca dados de chamadas diretas (ALO)."""
+    table = f"registros_chamadas_{data_hoje.strftime('%Y_%m')}"
+    dt_ini = f"{data_hoje.strftime('%Y-%m-%d')} 00:00:00"
+    dt_fim = f"{data_hoje.strftime('%Y-%m-%d')} 23:59:59"
+    grupos_str = ','.join(map(str, GRUPOS_ALO_DIRETO))
+    
+    log("🔍 Buscando dados para o Quadro de Atendimento Direto...", Colors.BLUE)
+
+    query = f"""
+        SELECT 
+            grupo_origem, 
+            ddd, 
+            telefone, 
+            ROUND(duracao_conversa_ms / 1000) AS duracao_seg
+        FROM {table}
+        WHERE data_hora BETWEEN '{dt_ini}' AND '{dt_fim}'
+          AND grupo_origem IN ({grupos_str})
+          AND agente_atendimento <> ''
+          AND agente_atendimento IS NOT NULL
+          AND agente_atendimento NOT LIKE 'URA%' -- Exemplo de filtro
+          AND duracao_conversa_ms IS NOT NULL
+    """
+    try:
+        return pd.read_sql(query, conn)
+    except pd.io.sql.DatabaseError as e:
+        log(f"Erro ao executar query: {e}", Colors.RED)
+        log("Verifique se a tabela (ex: 'registros_chamadas_...') e as colunas (ex: 'grupo_origem') existem no banco.", Colors.YELLOW)
+        return pd.DataFrame()
+
+
+def generate_direct_report(df_calls, df_vendas):
+    """Gera o relatório de atendimento direto de forma otimizada."""
+    if df_calls.empty:
+        log("⚠️ Nenhum dado encontrado para o relatório de Atendimento Direto.", Colors.YELLOW)
+        return pd.DataFrame()
+
+    df_calls['TelefoneCompleto'] = df_calls['ddd'].astype(str) + df_calls['telefone'].astype(str)
+    df_calls = df_calls.merge(df_vendas, on='TelefoneCompleto', how='left')
+
+    grouped = df_calls.groupby('grupo_origem')
+    df_report = pd.DataFrame({
+        'Grupo Atendimento': grouped.size().index,
+        'Total Atendidas': grouped['TelefoneCompleto'].nunique().values,
+        'Atend. Efetivo (>7s)': grouped.apply(lambda x: x.loc[x['duracao_seg'] > 7, 'TelefoneCompleto'].nunique()).values,
+        'CPC (>90s)': grouped.apply(lambda x: x.loc[x['duracao_seg'] > 90, 'TelefoneCompleto'].nunique()).values,
+        'Vendas': grouped['Status'].apply(lambda s: s.notna().sum()).values
+    })
+
+    for col, num, den in [
+        ('% Efetivo', 'Atend. Efetivo (>7s)', 'Total Atendidas'),
+        ('% CPC', 'CPC (>90s)', 'Atend. Efetivo (>7s)'),
+        ('Conversão (%)', 'Vendas', 'Atend. Efetivo (>7s)')
+    ]:
+        df_report[col] = (df_report[num] / df_report[den]) * 100
+
+    # Linha total
+    total = df_report.sum(numeric_only=True)
+    total['Grupo Atendimento'] = 'TOTAL'
+    for col, num, den in [
+        ('% Efetivo', 'Atend. Efetivo (>7s)', 'Total Atendidas'),
+        ('% CPC', 'CPC (>90s)', 'Atend. Efetivo (>7s)'),
+        ('Conversão (%)', 'Vendas', 'Atend. Efetivo (>7s)')
+    ]:
+        total[col] = (total[num] / total[den]) * 100 if total[den] > 0 else 0
+
+    df_final = pd.concat([df_report, pd.DataFrame([total])], ignore_index=True)
+    df_final.fillna(0, inplace=True)
+    
+    int_cols = ['Total Atendidas', 'Atend. Efetivo (>7s)', 'CPC (>90s)', 'Vendas']
+    df_final[int_cols] = df_final[int_cols].astype(int)
+    
+    for col in ['% Efetivo', '% CPC', 'Conversão (%)']:
+        df_final[col] = df_final[col].map('{:.2f}%'.format)
+
+    return df_final[['Grupo Atendimento', 'Total Atendidas', 'Atend. Efetivo (>7s)', '% Efetivo',
+                     'CPC (>90s)', '% CPC', 'Vendas', 'Conversão (%)']]
+
+
+# ==============================================================
+# ======================== VISUALIZAÇÃO ========================
+# ==============================================================
+
+def plot_summary_table(df, title):
+    """Exibe a tabela de resultados formatada graficamente."""
+    if df.empty:
+        return
+
+    fig, ax = plt.subplots(figsize=(max(12, len(df.columns) * 1.5), max(2.5, len(df) * 0.5)))
+    ax.axis('tight'); ax.axis('off')
+    table = ax.table(cellText=df.values, colLabels=df.columns, cellLoc='center', loc='center')
+    table.auto_set_font_size(False)
+    table.set_fontsize(10)
+    table.scale(1.2, 1.2)
+
+    for (row, col), cell in table.get_celld().items():
+        if row == 0: # Cabeçalho
+            cell.set_text_props(weight='bold', color='white')
+            cell.set_facecolor('#40466e')
+        elif row == len(df.index): # Linha Total
+            cell.set_text_props(weight='bold')
+            cell.set_facecolor('#f2f2f2')
+
+    plt.suptitle(title, fontsize=16, weight='bold')
+    plt.tight_layout(rect=[0, 0.03, 1, 0.95])
+    
+    # Salvar a imagem em vez de (ou além de) mostrar
+    filename = f"{title.replace(' ', '_').replace(':', '').replace('/', '-')}.png"
+    plt.savefig(filename, dpi=150, bbox_inches='tight')
+    log(f"📊 Gráfico salvo como '{filename}'", Colors.GREEN)
+    
+    # Descomente a linha abaixo se quiser que o gráfico abra numa janela
+    # plt.show()
+
+
+# ==============================================================
+# ========================= EXECUÇÃO ===========================
+# ==============================================================
+
+if __name__ == "__main__":
+    today = date.today()
+    conn = get_db_connection()
+
+    try:
+        df_vendas = read_sales_data(CAMINHO_ARQUIVO_VENDAS)
+
+        # --- QUADRO 1 ---
+        df_disp, df_tran = fetch_dtmf_data(conn, today)
+        dtmf_report = generate_dtmf_report(df_disp, df_tran, df_vendas)
+
+        if not dtmf_report.empty:
+            print("\n" + "="*120)
+            print(f"       QUADRO 1: PERFORMANCE DE TRANSFERÊNCIA (URA) - {today.strftime('%d/%m/%Y')}")
+            print("="*120)
+            print(dtmf_report.to_string(index=False))
+            plot_summary_table(dtmf_report, f"Quadro 1: URA - {today.strftime('%d/%m/%Y')}")
+
+        # --- QUADRO 2 ---
+        df_direct = fetch_direct_call_data(conn, today)
+        alo_report = generate_direct_report(df_direct, df_vendas)
+
+        if not alo_report.empty:
+            print("\n" + "="*120)
+            print(f"       QUADRO 2: PERFORMANCE DE ATENDIMENTO DIRETO - {today.strftime('%d/%m/%Y')}")
+            print("="*120)
+            print(alo_report.to_string(index=False))
+            plot_summary_table(alo_report, f"Quadro 2: Direto - {today.strftime('%d/%m/%Y')}")
+
+    except Exception as e:
+        log(f"Erro na execução principal: {e}", Colors.RED)
+    finally:
+        if conn and conn.is_connected():
+            conn.close()
+            log("Conexão com o banco encerrada.", Colors.GREEN)
